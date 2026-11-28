@@ -57,6 +57,9 @@ export VICTORY_LOG_FILE
 # VICTORY_GUARD_REST=50000 (50 ms, 3 by default): a change of protection costs
 # far more under Wine (Wine's lock, every core's TLB); a block the title just
 # wrote rests longer: blocks made read-only a frame 861 -> 461, faults 478 -> 364.
+# VICTORY_WC_NO_BACK=1 with VICTORY_WC_NO_BACK_MIN_KB=1024 (as VIctory-NVIDIA's launcher): what
+# shaders write into big write-combined title memory, which the title's CPU does not read,
+# stays on the card (RTX 5060 prologue: copying back 27 -> 11 ms a frame, preparing 79 -> 67).
 for setting in \
     VICTORY_AMBIENT_AIR=1.5 VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 \
     VICTORY_CARD_REHASH_RUNS=1 VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 \
@@ -64,11 +67,23 @@ for setting in \
     VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT=1 VICTORY_THIN=0 VICTORY_JOIN_PARTS=0 \
     VICTORY_TEXTURE_GUARD=0 VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_CBV=1 \
     VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1 VICTORY_CARD_BUFFERS_MIN_KB=64 \
-    VICTORY_COMMITTED_QUERY=1 VICTORY_HAIR=1 VICTORY_GUARD_REST=50000; do
+    VICTORY_COMMITTED_QUERY=1 VICTORY_HAIR=1 VICTORY_GUARD_REST=50000 \
+    VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024; do
     name=${setting%%=*}
     [[ -n ${!name:-} ]] || export "$setting"
 done
 [[ -n ${VICTORY_LOG:-} || -n ${RUST_LOG:-} ]] || export VICTORY_LOG=warn
+# Wine writes a `fixme` line for every call it does not implement, and the
+# layer makes some in hot paths: one session logged 33,198 (#116). Proton
+# defaults to this already; plain wine (VICTORY_WINE=1) does not.
+# The title ends itself (a write to 0 at +0x23cf683) when its main loop has
+# not ticked for 30 s, as while its first frames wait for their compute
+# pipelines: while bit 0 of title+0x71b6330 is set its watchdog starts over.
+# Only for that build (image hash b99f876b74d4a77f...), as in Play-VIctory*.cmd.
+: "${VICTORY_POKE:=b99f876b74d4a77f@71b6330:1}"
+export VICTORY_POKE
+: "${WINEDEBUG:=-all}"
+export WINEDEBUG
 # On an NVIDIA card the title's own upscaler (VICTORY_UPSCALER=6), not
 # FidelityFX's (7, the title's choice on Series S): FidelityFX's is a network
 # of 8-bit dot products, and its eight largest layers took 120 of the 200 ms
@@ -76,6 +91,15 @@ done
 # avoids its divide by zero at output sizes other than 1920x1080.
 if [[ -z ${VICTORY_UPSCALER:-} && -e /proc/driver/nvidia/version ]]; then
     export VICTORY_UPSCALER=6
+fi
+# On a host of 32-lane waves (NVIDIA) the decal heap's CS_DefragHeap_ComputeRelocations
+# (02384a60fda6f2d0) runs only in a form whose two host waves meet by spinning: 18.6 ms of an
+# RTX 5060's frame, the costliest command (VICTORY_GPU_TIMING). VICTORY_SKIP_DEFRAG=1 leaves it
+# out, as VIctory-NVIDIA's launcher does: prologue 102 -> 91 ms a frame, waits for the card
+# 22.7 -> 5.2 ms. Not by default: without it decals the heap moves come out black (beer
+# bottles' labels in the boat mission, #94).
+if [[ ${VICTORY_SKIP_DEFRAG:-0} == 1 && -z ${VICTORY_SKIP_PIPELINES:-} ]]; then
+    export VICTORY_SKIP_PIPELINES=02384a60fda6f2d0
 fi
 
 # VICTORY_CONSOLE: series-x or series-s (series-s fits an 8 GB card: docs/profiling.md).

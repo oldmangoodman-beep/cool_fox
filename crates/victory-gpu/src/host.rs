@@ -381,6 +381,29 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// Memory the card touches every frame (render targets, depth, unordered
+/// access): kept on the card before other memory when the system has to
+/// move some to the PC's (`ID3D12Device1::SetResidencyPriority`, high).
+/// All memory was normal priority, so over budget (13.5 GB in use against a
+/// budget of 12.7-14 GB on a 16 GB card, the budget changing each frame) the
+/// system could move render targets as soon as textures. `VICTORY_RESIDENCY_PRIORITY=0`:
+/// not asked, as before. Counted ([`PRIORITIZED`]).
+pub(crate) fn keep_on_card(device: &ID3D12Device, object: &impl Interface) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: a live resource of the device's; one object, one priority.
+    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    PRIORITIZED[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Memory asked to stay on the card ([`keep_on_card`]), and asks refused.
+pub(crate) static PRIORITIZED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1169,6 +1192,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// A render target asked to stay on the card is counted as asked, not
+    /// refused (on the WARP device, which takes the call).
+    #[test]
+    fn a_render_target_is_asked_to_stay_on_the_card() {
+        let Ok(adapter) = warp_adapter() else { return };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain device on the software adapter.
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut target: Option<ID3D12Resource> = None;
+        // SAFETY: a plain committed texture of the device's.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target)
+        }
+        .unwrap();
+        let [asked, refused] = [0, 1].map(|i| PRIORITIZED[i].load(Ordering::Relaxed));
+        keep_on_card(&device, target.as_ref().unwrap());
+        assert_eq!(PRIORITIZED[0].load(Ordering::Relaxed), asked + 1);
+        assert_eq!(PRIORITIZED[1].load(Ordering::Relaxed), refused);
+    }
 
     #[test]
     fn warp_adapter_accepts_only_software() {
@@ -3453,21 +3511,34 @@ static WIDE_WRITES: Mutex<Option<std::collections::HashMap<(usize, usize, usize)
 /// `address`, through a root view of `pipeline`, a view in a table (0) or a
 /// raw address (1).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
-    if len < 1 << 20 {
+pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize, table: bool) {
+    // Also the small ones (a page or less): fills of a few hundred bytes
+    // wait for flights that declare exactly their range, and nothing said
+    // which pass declares it.
+    // Asked for (`VICTORY_BLAME_SMALL=1`): thousands of small views a frame
+    // would be noted under this lock otherwise, in runs that measure.
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    let small = len <= 4096 && *SMALL.get_or_init(|| std::env::var_os("VICTORY_BLAME_SMALL").is_some_and(|v| v == "1"));
+    if len < 1 << 20 && !small {
         return;
     }
     let mut all = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let e = all
         .get_or_insert_with(Default::default)
-        .entry((address as usize, (address + len) as usize, pipeline))
+        // (A table's writes keyed apart from a root view's of the same pipeline.)
+        .entry((address as usize, (address + len) as usize, pipeline ^ usize::from(table) << (usize::BITS - 1)))
         .or_insert_with(|| {
-            let shaders = match pipeline {
-                0 => "a view in a table".into(),
-                1 => "a raw address".into(),
-                p => crate::pipeline::host_pipeline(p as crate::object::This).map_or_else(String::new, |p| {
+            let hashes = |p: usize| {
+                crate::pipeline::host_pipeline(p as crate::object::This).map_or_else(String::new, |p| {
                     p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join("+")
-                }),
+                })
+            };
+            let shaders = match (pipeline, table) {
+                (0, _) => "a view in a table".into(),
+                (1, _) => "a raw address".into(),
+                // What declares the range, not that it wrote there.
+                (p, true) => format!("a view in a table of {}", hashes(p)),
+                (p, false) => hashes(p),
             };
             (0, shaders)
         });
@@ -3546,7 +3617,7 @@ fn log_blame(frames: f64) {
             passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
         tracing::info!(
             "waited for flights, per frame: {:.1} ms in {:.2} waits for {kind} +{len:#x} (last at {at:#x}), in shader writes declared \
-             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
+             over {from:#x}+{size:#x} (declared per frame over a megabyte or more, or a page or less, there, by shader: {}){}{why}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             passes.join(", "),
@@ -3644,7 +3715,22 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    if placed.is_empty() {
+        return None;
+    }
+    // Named like the other reads: unnamed, this wait was counted as "a host
+    // copy of what a copy done on the card wrote", which it is not. The
+    // destination named is one a step reads, not merely the first collected.
+    #[cfg(feature = "diagnostics")]
+    {
+        let read = placed.iter().copied().find(|&range| place::read_by(runs, vec![range]))?;
+        if count {
+            blame("a read of a buffer copy's destination at its place", written, read.0, read.1 - read.0);
+        }
+        Some(WHY_READ)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    place::read_by(runs, placed).then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -6207,6 +6293,9 @@ impl Host {
             None => runs,
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let parts = place::submission_parts(&parts, runs.iter().map(|list| {
+            list.deferred().copies.iter().any(|step| matches!(step, Step::Placed(_)))
+        }));
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -6435,6 +6524,7 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
             firsts
@@ -6443,10 +6533,18 @@ impl Host {
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
         } else {
-            vec![&lists[..]]
+            std::iter::once(0).chain(cuts.iter().copied())
+                .zip(cuts.iter().copied().chain([lists.len()]))
+                .map(|(a, b)| &lists[a..b]).collect()
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<_> = std::iter::once(0).chain(cuts.iter().copied())
+            .zip(cuts.iter().copied().chain([lists.len()]))
+            .map(|(a, b)| &lists[a..b]).collect();
+        #[cfg(feature = "diagnostics")]
+        let individual = timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let individual = false;
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -6455,6 +6553,11 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
+                // The call boundary orders the GPU and decays buffers;
+                // no CPU wait is needed between these groups.
+                if !individual && i + 1 < groups.len() {
+                    continue;
+                }
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -9793,6 +9896,13 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if wc_left > 0.0 {
+                tracing::info!(
+                    "{wc_left:.1} MB a frame of ranges shaders were declared to write in write-combined memory left on the card \
+                     (VICTORY_WC_NO_BACK: neither compared nor copied back)"
+                );
+            }
         }
         {
             let [own, asking, still, all] =
@@ -9839,7 +9949,6 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
@@ -9982,12 +10091,14 @@ impl Meter {
                 );
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
-                    );
-                }
+            }
+            // The reasons draws went undrawn (all of them with diagnostics).
+            let reasons = if cfg!(feature = "diagnostics") { 40 } else { 8 };
+            for (why, n) in drops.iter().take(reasons) {
+                tracing::info!(
+                    "dropped {:.1}/frame without a host pipeline: {why}",
+                    *n as f64 / frames
+                );
             }
         }
         if self.caption.is_none() {
@@ -10492,7 +10603,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none); {} render targets, depth and unordered textures asked to stay on the card ({} refused)",
             when,
             own[0] >> 20,
             own[1] >> 20,
@@ -10501,7 +10612,9 @@ impl Host {
             shared[0] >> 20,
             shared[1] >> 20,
             shared[2] >> 20,
-            shared[3] >> 20
+            shared[3] >> 20,
+            PRIORITIZED[0].load(Ordering::Relaxed),
+            PRIORITIZED[1].load(Ordering::Relaxed)
         );
     }
 
@@ -11234,9 +11347,8 @@ mod refresh_tests {
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // One at a time, as submissions are (with other tests' too).
+        let _one = crate::watch::one_submission();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -11615,6 +11727,7 @@ mod refresh_tests {
             let look = |expected: bool, what: &str| {
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
+                let _one = crate::watch::one_submission();
                 let mut known = false;
                 for _ in 0..100 {
                     crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);

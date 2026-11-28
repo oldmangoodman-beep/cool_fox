@@ -1208,6 +1208,19 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// Tests: held while a test stands a submission's asking ([`ask_once`] to
+/// [`ask_once_end`], or [`ask_ahead`] and [`ask_rest`]). The journal holds
+/// one such asking, as the one submitting lane makes them; tests run beside
+/// one another in one process, and another test's asking or its end in the
+/// middle of one replaced or ended it (`no_write_is_lost_with_port_7`: "round
+/// 172, page 7: 93722 is not after 93725", 2 runs in 15 of the whole suite,
+/// none in 48 of that test alone).
+#[cfg(test)]
+pub(crate) fn one_submission() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
@@ -1234,6 +1247,35 @@ pub(crate) fn wrote(at: usize, len: usize) {
         for other in others {
             j.notes.note(other / PAGE, WHOLE, now);
         }
+    }
+}
+
+/// The 64 KiB blocks at other addresses that show pages of `[at, at +
+/// len)` ([`elsewhere`]), each once.
+fn other_blocks(at: usize, len: usize) -> Vec<usize> {
+    let mut others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
+    others.sort_unstable();
+    others.dedup();
+    others
+}
+
+/// `[at, at + len)` is written in a way the guards do not see (our own
+/// write, a file read the kernel does): the placed textures there change
+/// with no descriptor written, and so do those at every other address that
+/// shows the same pages. A texture viewed at such an address kept the old
+/// bytes until its next look found it changed (21,001 times in a 6.5-minute
+/// session: "a texture picked by index changed after its upload with
+/// nothing to tell of it", every one of them with its blocks shown
+/// elsewhere, most found 2 to 100 frames late).
+/// `VICTORY_ALIAS_WRITES=0`: the range alone, as before.
+fn written_unseen(at: usize, len: usize) {
+    crate::descriptor::host::remapped(at, len);
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_ALIAS_WRITES").is_some_and(|v| v == "0")) {
+        return;
+    }
+    for other in other_blocks(at, len) {
+        crate::descriptor::host::remapped(other, BLOCK);
     }
 }
 
@@ -2094,18 +2136,30 @@ fn placeholder(block: usize) -> bool {
     // (Class 3 answers with the kind of memory in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    /// Wine has no answer for the class ("unknown information class",
+    /// `STATUS_INVALID_INFO_CLASS`) and logs a `fixme` line for each asking:
+    /// asked once, the fallback below is taken from then on (#114).
+    static UNANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
     let mut region = Region::default();
-    // SAFETY: the answer's room and its size.
-    let status = unsafe {
-        NtQueryVirtualMemory(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            (block * BLOCK) as *const _,
-            MEMORY_REGION_INFORMATION_EX,
-            (&raw mut region).cast(),
-            size_of::<Region>(),
-            std::ptr::null_mut(),
-        )
+    let status = if UNANSWERED.load(std::sync::atomic::Ordering::Relaxed) {
+        STATUS_INVALID_INFO_CLASS
+    } else {
+        // SAFETY: the answer's room and its size.
+        unsafe {
+            NtQueryVirtualMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                (block * BLOCK) as *const _,
+                MEMORY_REGION_INFORMATION_EX,
+                (&raw mut region).cast(),
+                size_of::<Region>(),
+                std::ptr::null_mut(),
+            )
+        }
     };
+    if status == STATUS_INVALID_INFO_CLASS {
+        UNANSWERED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if status >= 0 {
         return region.region_type & PLACEHOLDER_RESERVATION != 0;
     }
@@ -3299,7 +3353,7 @@ pub fn writing(at: usize, len: usize) {
         let _ = opened;
     }
     // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    written_unseen(at, len);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3329,7 +3383,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    written_unseen(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
@@ -3723,6 +3777,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4400,6 +4455,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _one = one_submission();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -4745,6 +4801,18 @@ mod tests {
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    /// A write the guards do not see (our own, a file read) at one view of
+    /// some pages names the other views of them too, so that the textures
+    /// placed there are looked at again.
+    #[test]
+    fn a_write_unseen_at_one_view_names_the_other_views() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        assert_eq!(other_blocks(one, SIZE), vec![two, two + BLOCK]);
+        assert_eq!(other_blocks(two + BLOCK, 16), vec![one + BLOCK]);
+        drop_views(section, &[one, two], SIZE);
     }
 
     /// The title wrote the pages of a guarded texture through another view
@@ -5898,6 +5966,7 @@ mod port7_tests {
     /// before asking is told of that write.
     #[test]
     fn no_write_is_lost_with_port_7() {
+        let _one = one_submission();
         askers_and_a_submission(1);
         askers_and_a_submission(2);
     }
